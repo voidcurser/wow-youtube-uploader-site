@@ -34,3 +34,10 @@ start_uploader.bat.txt
 # Windows
 Thumbs.db
 desktop.ini
+short_status_token.json*
+watch_reviewed.json*
+custom_thumbnail_jobs/
+uploader_task_backup_*.xml
+patch_shorts_reliability.py
+patch_short_status_auth.py
+uploader_backup_*.py

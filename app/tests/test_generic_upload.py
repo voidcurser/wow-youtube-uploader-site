@@ -1,5 +1,6 @@
 """Offline checks: no Google sign-in, network requests, or real recordings."""
 import hashlib
+from contextlib import ExitStack
 import tempfile
 import unittest
 from pathlib import Path
@@ -70,7 +71,7 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(description,
             "World of Warcraft gameplay.\n\nCharacter: Stonewarden\n"
             "Realm: The Maelstrom\nSpec: Restoration Shaman\nRole: Healer\n\n"
-            "#WorldOfWarcraft #WoW #RestorationShaman #MythicPlus #HealerPOV\n")
+            "#WorldOfWarcraft #WoW #Warcraft #MMORPG #WoWCommunity #BlizzardGames #WoWYouTuber #RestorationShaman #WoWMidnight #Midnight #MythicPlus #HealerPOV\n")
         self.assertIn("Mythic+", uploader.get_tags("Restoration Shaman", "Stonewarden", "The Maelstrom"))
 
     def test_general_upload_metadata_and_public_status(self):
@@ -161,21 +162,21 @@ class PopupTests(unittest.TestCase):
                 title_entry = next(w for w in root.winfo_children() if type(w) is tk.Entry)
                 title_entry.insert(0, title)
                 if general and game_version == "retail":
-                    buttons["Other WoW video…"].invoke()
+                    next(w for w in widgets if isinstance(w, tk.Button) and (w.cget("text").startswith("Other WoW video") or w.cget("text") == "Back to Mythic+")).invoke()
                     if back:
-                        buttons["Other WoW video…"].invoke()
+                        next(w for w in widgets if isinstance(w, tk.Button) and (w.cget("text").startswith("Other WoW video") or w.cget("text") == "Back to Mythic+")).invoke()
                     else:
                         next(w for w in widgets if isinstance(w, tk.Text)).insert("1.0", "A new adventure.")
                         entries = [w for w in widgets if type(w) is tk.Entry]
                         entries[-1].insert(0, headline)
                 root.update_idletasks()
-                character_combo = next(w for w in root.winfo_children() if isinstance(w, ttk.Combobox))
+                character_combo = next(w for w in widgets if isinstance(w, ttk.Combobox) and w.master == next(x for x in widgets if isinstance(x, tk.Label) and x.cget("text").startswith("Character")).master)
                 state["character_choices"] = character_combo.cget("values")
                 state["character"] = character_combo.get()
                 state["modal_title"] = root.title()
                 state["mythic_frame_manager"] = next(w for w in widgets if isinstance(w, tk.Spinbox)).master.winfo_manager()
                 state["required_height"] = root.winfo_reqheight()
-                state["available_height"] = 750 if game_version == "forever" or general and not back else 630
+                state["available_height"] = int(root.geometry().split("x")[1].split("+")[0])
                 buttons["Upload"].invoke()
                 try:
                     if root.winfo_exists():
@@ -183,25 +184,24 @@ class PopupTests(unittest.TestCase):
                 except tk.TclError:
                     pass  # A successful upload already destroyed the popup.
 
-            with (
-                patch.object(tk, "Tk", side_effect=create_root),
-                patch.object(original_tk, "mainloop", lambda root: drive_form(root)),
-                patch.object(uploader, "get_wow_characters", side_effect=scan_characters),
-                patch.object(uploader, "load_settings", return_value=settings_data),
-                patch.object(uploader, "save_settings") as settings_save,
-                patch.object(uploader, "UPLOAD_JOURNAL_FILE", str(Path(folder) / "upload_journal.json")),
-                patch.object(uploader, "save_uploaded") as history_save,
-                patch.object(uploader, "load_pending_thumbnails", side_effect=lambda: dict(pending)),
-                patch.object(uploader, "save_pending_thumbnails", side_effect=pending_save),
-                patch.object(uploader, "generate_thumbnail", side_effect=mock_mythic_thumbnail) as mythic_generator,
-                patch.object(uploader, "generate_generic_thumbnail", wraps=thumbnails.generate_generic_thumbnail) as general_generator,
-                patch.object(thumbnails, "OUTPUT_FOLDER", folder),
-                patch.object(uploader, "upload_video", return_value="offline-id", side_effect=upload_error) as upload,
-                patch.object(uploader, "upload_thumbnail", side_effect=thumbnail_error) as thumbnail_upload,
-                patch.object(uploader, "show_error_dialog", return_value=False),
-                patch.object(uploader.messagebox, "showwarning") as warning,
-                patch.object(uploader.messagebox, "showerror") as error,
-            ):
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(tk, "Tk", side_effect=create_root))
+                stack.enter_context(patch.object(original_tk, "mainloop", lambda root: drive_form(root)))
+                stack.enter_context(patch.object(uploader, "get_wow_characters", side_effect=scan_characters))
+                stack.enter_context(patch.object(uploader, "load_settings", return_value=settings_data))
+                settings_save = stack.enter_context(patch.object(uploader, "save_settings"))
+                stack.enter_context(patch.object(uploader, "UPLOAD_JOURNAL_FILE", str(Path(folder) / "upload_journal.json")))
+                history_save = stack.enter_context(patch.object(uploader, "save_uploaded"))
+                stack.enter_context(patch.object(uploader, "load_pending_thumbnails", side_effect=lambda: dict(pending)))
+                stack.enter_context(patch.object(uploader, "save_pending_thumbnails", side_effect=pending_save))
+                mythic_generator = stack.enter_context(patch.object(uploader, "generate_thumbnail", side_effect=mock_mythic_thumbnail))
+                general_generator = stack.enter_context(patch.object(uploader, "generate_generic_thumbnail", wraps=thumbnails.generate_generic_thumbnail))
+                stack.enter_context(patch.object(thumbnails, "OUTPUT_FOLDER", folder))
+                upload = stack.enter_context(patch.object(uploader, "upload_video", return_value="offline-id", side_effect=upload_error))
+                thumbnail_upload = stack.enter_context(patch.object(uploader, "upload_thumbnail", side_effect=thumbnail_error))
+                stack.enter_context(patch.object(uploader, "show_error_dialog", return_value=False))
+                warning = stack.enter_context(patch.object(uploader.messagebox, "showwarning"))
+                error = stack.enter_context(patch.object(uploader.messagebox, "showerror"))
                 try:
                     uploader.show_title_popup(str(source), MagicMock(), uploaded)
                     state.update(upload=upload, thumbnail_upload=thumbnail_upload, pending=dict(pending),

@@ -11,6 +11,16 @@ import uploader
 
 
 class RecordingQueueTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        for name, value in (("WATCH_FOLDER", temp.name),
+                            ("WATCH_REVIEWED_FILE", os.path.join(temp.name, "reviewed.json")),
+                            ("UPLOAD_JOURNAL_FILE", os.path.join(temp.name, "journal.json"))):
+            patcher = patch.object(uploader, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_created_events_only_enqueue_once_without_creating_windows(self):
         handler = uploader.RecordingHandler(MagicMock(), [])
         event = SimpleNamespace(is_directory=False, src_path="recording.mp4")

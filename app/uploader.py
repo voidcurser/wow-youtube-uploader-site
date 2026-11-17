@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 from contextlib import closing
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import messagebox, ttk, filedialog
 
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -62,6 +62,9 @@ UPLOADED_FILE = os.path.join(BASE_DIR, "uploaded.json")
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 PENDING_THUMBNAILS_FILE = os.path.join(BASE_DIR, "pending_thumbnails.json")
 UPLOAD_JOURNAL_FILE = os.path.join(BASE_DIR, "upload_journal.json")
+WATCH_REVIEWED_FILE = os.path.join(BASE_DIR, "watch_reviewed.json")
+SHORT_STATUS_TOKEN = os.path.join(BASE_DIR, "short_status_token.json")
+SHORT_STATUS_SCOPES = ["https://www.googleapis.com/auth/youtube.readonly"]
 
 DUNGEONS = [
     ("Altar of Fangs", "AltarOfFangs"),
@@ -598,7 +601,8 @@ def wait_until_finished(file_path):
     last_size = -1
     stable_count = 0
 
-    while stable_count < 3:
+    # A brief recording pause must not be mistaken for completion.
+    while stable_count < 6:
 
         if not os.path.exists(file_path):
             return False
@@ -678,6 +682,14 @@ def _probe_video(file_path, ffprobe):
     if not math.isfinite(duration) or duration <= 0 or width <= 0 or height <= 0:
         raise ValueError("Could not determine the recording duration or dimensions.")
     return duration, width, height
+
+
+def validate_ready_short(source_path):
+    ffprobe = _short_tools()[1]
+    duration, width, height = _probe_video(source_path, ffprobe)
+    if duration > 180 or width > height:
+        raise ValueError(f"An edited Short must be square or vertical and at most 180 seconds. Found {width}x{height}, {duration:.2f}s.")
+    logging.info("Ready Short validated (no conversion): %s (%sx%s, %.2fs)", source_path, width, height, duration)
 
 
 def make_vertical_short(source_path):
@@ -887,7 +899,8 @@ def save_pending_thumbnails(pending):
 
 
 def upload_thumbnail(youtube, video_id, thumbnail_path):
-    media = MediaFileUpload(thumbnail_path, mimetype="image/jpeg", resumable=False)
+    mime = "image/png" if thumbnail_path.lower().endswith(".png") else "image/jpeg"
+    media = MediaFileUpload(thumbnail_path, mimetype=mime, resumable=False)
     with closing(media.stream()):
         youtube.thumbnails().set(
             videoId=video_id,
@@ -908,15 +921,77 @@ def delete_after_thumbnail_success(record):
                 logging.exception("Could not delete %s: %s", field, path)
 
 
-def retry_pending_thumbnails(youtube):
+def copy_custom_thumbnail(source):
+    # Keep a job-owned copy; the original selected image must NEVER be deleted.
+    from PIL import Image
+    if os.path.getsize(source) > 50 * 1024 * 1024:
+        raise ValueError("Thumbnail exceeds the 50 MB upload limit.")
+    with Image.open(source) as image:
+        fmt = image.format
+        image.verify()
+    if fmt not in ("JPEG", "PNG"):
+        raise ValueError("Select a valid JPEG or PNG image.")
+    directory = os.path.join(BASE_DIR, "custom_thumbnail_jobs")
+    os.makedirs(directory, exist_ok=True)
+    dest = os.path.join(directory, uuid.uuid4().hex + (".png" if fmt == "PNG" else ".jpg"))
+    shutil.copyfile(source, dest)
+    return dest
+
+
+def get_short_status_youtube(allow_authorize=False):
+    """Use a separate read-only grant, leaving the normal upload token intact."""
+    creds = None
+    if os.path.isfile(SHORT_STATUS_TOKEN):
+        try:
+            creds = Credentials.from_authorized_user_file(SHORT_STATUS_TOKEN, SHORT_STATUS_SCOPES)
+            if not creds.valid and creds.refresh_token:
+                creds.refresh(Request())
+                temp = SHORT_STATUS_TOKEN + ".tmp"
+                with open(temp, "w", encoding="utf-8") as f:
+                    f.write(creds.to_json())
+                os.replace(temp, SHORT_STATUS_TOKEN)
+        except (ValueError, OSError, RefreshError):
+            logging.exception("Short processing read-only authorization unavailable")
+            creds = None
+    if not creds or not creds.valid:
+        if not allow_authorize:
+            return None
+        flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRET_FILE, SHORT_STATUS_SCOPES)
+        creds = flow.run_local_server(port=0, access_type="offline", prompt="consent select_account", timeout_seconds=180)
+        if not creds.has_scopes(SHORT_STATUS_SCOPES):
+            raise RuntimeError("Read-only YouTube access was not granted.")
+        temp = SHORT_STATUS_TOKEN + ".tmp"
+        with open(temp, "w", encoding="utf-8") as f:
+            f.write(creds.to_json())
+        os.replace(temp, SHORT_STATUS_TOKEN)
+        logging.info("Short processing read-only authorization saved")
+    return build("youtube", "v3", credentials=creds)
+
+
+def short_processing_complete(youtube, video_id):
+    response = youtube.videos().list(part="processingDetails", id=video_id).execute()
+    items = response.get("items", [])
+    state = items[0].get("processingDetails", {}).get("processingStatus") if items else None
+    if state in ("failed", "terminated"):
+        logging.error("Short processing status %s for %s; retained source and thumbnail", state, video_id)
+    return state == "succeeded"
+
+
+def retry_pending_thumbnails(youtube, shorts_only=False):
     # Only retry thumbnails for an existing video ID; NEVER reupload the MP4.
     pending = load_pending_thumbnails()
     for video_id, record in list(pending.items()):
+        if shorts_only and not record.get("is_short"):
+            continue
         thumbnail_path = record.get("thumbnail_path")
         if not thumbnail_path or not os.path.isfile(thumbnail_path):
             logging.error("Missing pending thumbnail for %s: %s", video_id, thumbnail_path)
             continue
         try:
+            if record.get("is_short"):
+                status_api = get_short_status_youtube()
+                if status_api is None or not short_processing_complete(status_api, video_id):
+                    continue
             upload_thumbnail(youtube, video_id, thumbnail_path)
         except Exception:
             logging.exception("Thumbnail retry failed for %s", video_id)
@@ -999,11 +1074,35 @@ def show_title_popup(
                               values=list(GAME_LABELS), state="readonly", width=24)
     game_combo.pack(side="left")
 
-    short_mode = tk.BooleanVar(root, value=False)
-    tk.Checkbutton(
-        root, text="Upload as YouTube Short (vertical 9:16, max 3 min)",
-        variable=short_mode, command=lambda: update_thumbnail_status(),
-    ).pack(pady=(0, 10))
+    format_var = tk.StringVar(root, value="Video")
+    format_frame = tk.Frame(root)
+    format_frame.pack(pady=(0, 6))
+    tk.Label(format_frame, text="Upload format:").pack(side="left", padx=(0, 6))
+    format_combo = ttk.Combobox(
+        format_frame, textvariable=format_var, state="readonly", width=31,
+        values=("Video", "Short - convert to vertical", "Short - already edited"),
+    )
+    format_combo.pack(side="left")
+    format_combo.bind("<<ComboboxSelected>>", lambda event: apply_upload_mode())
+
+    thumbnail_var = tk.StringVar(root, value="")
+    thumbnail_frame = tk.Frame(root)
+    thumbnail_frame.pack(pady=(0, 8))
+    thumbnail_label = tk.Label(thumbnail_frame, text="Auto thumbnail", width=27, anchor="w")
+    thumbnail_label.pack(side="left")
+    def choose_thumbnail():
+        path = filedialog.askopenfilename(parent=root, title="Choose custom thumbnail",
+                                           filetypes=[("JPEG / PNG", "*.jpg *.jpeg *.png")])
+        if path:
+            thumbnail_var.set(path)
+            thumbnail_label.config(text=os.path.basename(path)[:30])
+            update_thumbnail_status()
+    def clear_thumbnail():
+        thumbnail_var.set("")
+        thumbnail_label.config(text="Auto thumbnail")
+        update_thumbnail_status()
+    tk.Button(thumbnail_frame, text="Choose image...", command=choose_thumbnail).pack(side="left", padx=4)
+    tk.Button(thumbnail_frame, text="Clear", command=clear_thumbnail).pack(side="left")
 
     def selected_game():
         return GAME_LABELS[game_var.get()]
@@ -1139,8 +1238,14 @@ def show_title_popup(
 
     def update_thumbnail_status():
         game_version = selected_game()
-        if short_mode.get():
-            status = "Short: the whole gameplay is kept over a blurred vertical background. YouTube selects its thumbnail."
+        if thumbnail_var.get():
+            status = "Custom image selected; the original image will be kept."
+            available = False
+        elif format_var.get() == "Short - already edited":
+            status = "Edited Short: upload unchanged. Select an image or use YouTube's thumbnail."
+            available = False
+        elif format_var.get() == "Short - convert to vertical":
+            status = "Short: gameplay over a blurred vertical background. Select an image or use YouTube's thumbnail."
             available = False
         elif game_version == "survivors":
             status = "Azeroth Survivors: generic description and game tags. YouTube selects its thumbnail."
@@ -1262,8 +1367,17 @@ def show_title_popup(
         game_version = selected_game()
         is_forever = game_version == "forever"
         is_survivors = game_version == "survivors"
-        is_general = general_mode.get() or is_forever or is_survivors
-        is_short = short_mode.get()
+        is_ready_short = format_var.get() == "Short - already edited"
+        is_short = format_var.get() != "Video"
+        is_general = general_mode.get() or is_forever or is_survivors or is_ready_short
+        if is_ready_short:
+            selected_character = ""
+            selected_spec = ""
+            try:
+                validate_ready_short(file_path)
+            except Exception as exc:
+                messagebox.showerror("Edited Short validation", str(exc), parent=root)
+                return
         if not is_general:
             if selected_dungeon not in DUNGEON_IDS:
                 messagebox.showwarning("Missing dungeon", "Please select a dungeon.")
@@ -1286,7 +1400,7 @@ def show_title_popup(
 
             return
 
-        if not selected_character and not (is_forever or is_survivors):
+        if not selected_character and not (is_forever or is_survivors or is_ready_short):
 
             messagebox.showwarning(
                 "Missing character",
@@ -1313,7 +1427,7 @@ def show_title_popup(
             None
         )
 
-        if not character_data and (selected_character or not (is_forever or is_survivors)):
+        if not character_data and (selected_character or not (is_forever or is_survivors or is_ready_short)):
 
             messagebox.showerror(
                 "Character error",
@@ -1340,11 +1454,12 @@ def show_title_popup(
 
         settings["last_game_version"] = game_version
         profile = character_profile()
-        profile["last_character"] = selected_character
+        if not is_ready_short:
+            profile["last_character"] = selected_character
         if selected_spec:
             if selected_character:
                 profile.setdefault("character_specs", {})[selected_character] = selected_spec
-        if is_forever:
+        if is_forever and not is_ready_short:
             profile["last_spec"] = selected_spec
             if selected_character and not selected_spec:
                 profile.setdefault("character_specs", {}).pop(selected_character, None)
@@ -1402,8 +1517,29 @@ def show_title_popup(
         # Prepare thumbnail BEFORE uploading so missing assets don't create
         # a video without its requested thumbnail. Do not touch base templates.
         thumbnail_path = None
+        if is_short and thumbnail_var.get():
+            try:
+                status_api = get_short_status_youtube()
+                if status_api is None:
+                    if not messagebox.askyesno(
+                        "Short thumbnail authorization",
+                        "YouTube requires the Short to finish processing before a custom image can be applied. "
+                        "Allow one-time read-only YouTube access in Google using the SAME channel as the uploader? "
+                        "Your existing upload authorization is unchanged.",
+                        parent=root,
+                    ):
+                        return
+                    status_api = get_short_status_youtube(allow_authorize=True)
+                    if status_api is None:
+                        raise RuntimeError("Short status authorization did not complete.")
+            except Exception as exc:
+                logging.exception("Short processing authorization failed")
+                messagebox.showerror("Short thumbnail authorization", f"{exc}\n\nNo video was uploaded. You may clear the custom image to upload without it.", parent=root)
+                return
         try:
-            if is_short or is_survivors:
+            if thumbnail_var.get():
+                thumbnail_path = copy_custom_thumbnail(thumbnail_var.get())
+            elif is_short or is_survivors:
                 thumbnail_path = None
             elif is_general:
                 if is_forever or get_generic_template(character, game_version):
@@ -1417,7 +1553,7 @@ def show_title_popup(
                 )
             # The generator uses a predictable filename; give this recording
             # its own filename so a later recording can't overwrite a pending one.
-            if thumbnail_path and not is_general:
+            if thumbnail_path and not is_general and not thumbnail_var.get():
                 unique_thumb_path = os.path.join(
                     os.path.dirname(thumbnail_path),
                     f"upload_{uuid.uuid4().hex}.jpg",
@@ -1436,7 +1572,7 @@ def show_title_popup(
         # Convert before renaming, so a failed conversion never alters the
         # original recording's name or contents.
         upload_path = None
-        if is_short:
+        if is_short and not is_ready_short:
             try:
                 conversion_status.config(text="Converting Short... Please wait; this may take a few minutes.")
                 root.update_idletasks()
@@ -1476,7 +1612,7 @@ def show_title_popup(
                 except OSError:
                     logging.exception("Could not clean up unused Short: %s", upload_path)
 
-        if not is_short:
+        if not is_short or is_ready_short:
             upload_path = new_path
 
         # Persist uncertainty BEFORE the first network request. A native crash
@@ -1535,6 +1671,7 @@ def show_title_popup(
         record = {
             "video_path": new_path,
             "thumbnail_path": thumbnail_path,
+            "is_short": is_short,
         }
         try:
             if thumbnail_path:
@@ -1558,6 +1695,11 @@ def show_title_popup(
                 clear_upload_state(original_path)
         except Exception:
             logging.exception("Could not clear upload journal for %s", video_id)
+
+        if is_short and thumbnail_path:
+            # Keep the job in the durable pending list until YouTube processing succeeds.
+            logging.info("Short thumbnail queued until processing completes: %s", video_id)
+            return
 
         while thumbnail_path:
             try:
@@ -1656,14 +1798,15 @@ def show_title_popup(
         is_survivors = selected_game() == "survivors"
         if is_forever or is_survivors:
             general_mode.set(True)
-        if is_survivors:
+        ready_short = format_var.get() == "Short - already edited"
+        if is_survivors or ready_short:
             character_frame.pack_forget()
         else:
             character_frame.pack(after=title_entry)
-        if general_mode.get():
+        if general_mode.get() or ready_short:
             mythic_frame.pack_forget()
             general_frame.pack(before=button_frame)
-            root.geometry("620x840")
+            root.geometry("620x880" if not ready_short else "620x740")
             root.title("Azeroth Survivors Recording" if is_survivors else
                        "WoW Forever — Journey to 60" if is_forever else "Other WoW Video — Retail")
             spec_label.config(text="Class/spec (optional):" if is_forever else "Spec (optional):")
@@ -1671,11 +1814,11 @@ def show_title_popup(
         else:
             general_frame.pack_forget()
             mythic_frame.pack(before=button_frame)
-            root.geometry("620x720")
+            root.geometry("620x760")
             root.title("New WoW Recording — Retail")
             spec_label.config(text="Spec:")
             other_button.config(text="Other WoW video…")
-        if is_forever or is_survivors:
+        if is_forever or is_survivors or ready_short:
             other_button.pack_forget()
         else:
             other_button.pack(pady=(8, 12))
@@ -1734,6 +1877,7 @@ def show_title_popup(
     title_entry.focus_set()
 
     root.mainloop()
+    return file_path
 
 
 # ============================================================
@@ -1754,6 +1898,56 @@ class RecordingHandler(
         self.pending = queue.Queue()
         self._queued_paths = set()
         self._queue_lock = threading.Lock()
+        # Remember sizes of files present at startup. A metadata-only change
+        # must not enqueue every historical recording. Growth means a file
+        # that existed before restart was still being recorded.
+        self._startup_sizes = {}
+        self._session_offered = set()
+        # A durable baseline prevents reopening old files while recovering files
+        # added during downtime or missed by Windows filesystem notifications.
+        if os.path.exists(WATCH_REVIEWED_FILE):
+            with open(WATCH_REVIEWED_FILE, encoding="utf-8") as f:
+                self._reviewed = set(json.load(f))
+        else:
+            self._reviewed = {
+                os.path.normcase(os.path.abspath(os.path.join(WATCH_FOLDER, name)))
+                for name in os.listdir(WATCH_FOLDER) if name.lower().endswith(".mp4")
+            }
+            self._save_reviewed()
+        for name in os.listdir(WATCH_FOLDER):
+            if name.lower().endswith(".mp4"):
+                path = os.path.join(WATCH_FOLDER, name)
+                try:
+                    self._startup_sizes[os.path.normcase(os.path.abspath(path))] = os.path.getsize(path)
+                except OSError:
+                    pass
+
+    def _save_reviewed(self):
+        temp = WATCH_REVIEWED_FILE + ".tmp"
+        with open(temp, "w", encoding="utf-8") as f:
+            json.dump(sorted(self._reviewed), f)
+        os.replace(temp, WATCH_REVIEWED_FILE)
+
+    def remember_reviewed(self, *paths):
+        with self._queue_lock:
+            keys = {os.path.normcase(os.path.abspath(p)) for p in paths if p}
+            self._reviewed.update(keys)
+            self._session_offered.update(keys)
+            self._save_reviewed()
+
+    def scan_missed_recordings(self):
+        journal = load_upload_journal()
+        for name in sorted(os.listdir(WATCH_FOLDER)):
+            if not name.lower().endswith(".mp4"):
+                continue
+            path = os.path.join(WATCH_FOLDER, name)
+            key = os.path.normcase(os.path.abspath(path))
+            if key in self._reviewed or key in self._session_offered:
+                continue
+            if journal.get(key, {}).get("video_id"):
+                continue
+            if os.path.isfile(path):
+                self.enqueue_path(path, reason="recovered by folder scan")
 
     def enqueue_path(self, file_path, reason="watchdog"):
         """Watchdog only enqueues paths; it must never create a Tk window."""
@@ -1764,6 +1958,8 @@ class RecordingHandler(
         with self._queue_lock:
             known = {os.path.normcase(os.path.abspath(path)) for path in self.uploaded}
             if key in known or key in self._queued_paths:
+                return False
+            if reason not in ("manual review", "approved crash recovery", "moved into Captures", "existing recording grew after restart") and key in self._reviewed:
                 return False
             self._queued_paths.add(key)
         self.pending.put(file_path)
@@ -1783,6 +1979,25 @@ class RecordingHandler(
             return
         self.enqueue_path(event.src_path)
 
+    def on_modified(self, event):
+        # Only recover a recording that was ALREADY in Captures on startup
+        # and whose file size actually grew. Ignore metadata notifications
+        # for old videos, which previously caused dozens of unwanted popups.
+        if event.is_directory or not event.src_path.lower().endswith(".mp4"):
+            return
+        key = os.path.normcase(os.path.abspath(event.src_path))
+        initial_size = self._startup_sizes.get(key)
+        if initial_size is None:
+            return  # New recordings are already handled by on_created.
+        try:
+            current_size = os.path.getsize(event.src_path)
+        except OSError:
+            return
+        if current_size <= initial_size + 1024 * 1024:
+            return
+        self._startup_sizes[key] = current_size
+        self.enqueue_path(event.src_path, reason="existing recording grew after restart")
+
     def on_moved(self, event):
         if event.is_directory:
             return
@@ -1790,7 +2005,7 @@ class RecordingHandler(
         # Do not treat our own in-folder rename as a new recording.
         source_parent = os.path.normcase(os.path.abspath(os.path.dirname(event.src_path)))
         watch_parent = os.path.normcase(os.path.abspath(WATCH_FOLDER))
-        if source_parent != watch_parent:
+        if source_parent != watch_parent or not event.src_path.lower().endswith(".mp4"):
             self.enqueue_path(event.dest_path, reason="moved into Captures")
 
 
@@ -1903,21 +2118,50 @@ def main():
     try:
         # Watchdog runs on its own thread. Tkinter, all popups, and the YouTube
         # API client run exclusively on this main thread, one recording at a time.
-        offer_existing_recordings(event_handler)
+        if len(sys.argv) >= 3 and sys.argv[1] == "--review-file":
+            requested = os.path.abspath(sys.argv[2])
+            watch_root = os.path.normcase(os.path.abspath(WATCH_FOLDER))
+            if os.path.normcase(os.path.dirname(requested)) != watch_root:
+                raise ValueError("Manual review file must be directly in Captures")
+            event_handler.enqueue_path(requested, reason="manual review")
+        elif len(sys.argv) >= 2 and sys.argv[1] == "--recover":
+            # Recovery is opt-in. Never queue historical videos on a normal restart.
+            offer_existing_recordings(event_handler)
+        else:
+            logging.info("Watching new and missed recordings; historical baseline stays excluded")
+        next_scan = 0
+        next_thumbnail_retry = time.monotonic() + 30
         while True:
+            now = time.monotonic()
+            if now >= next_scan:
+                next_scan = now + 10
+                try:
+                    event_handler.scan_missed_recordings()
+                except Exception:
+                    logging.exception("Folder recovery scan failed")
+            if now >= next_thumbnail_retry:
+                next_thumbnail_retry = now + 60
+                try:
+                    retry_pending_thumbnails(youtube, shorts_only=True)
+                except Exception:
+                    logging.exception("Pending Short thumbnail retry failed")
             try:
                 file_path = event_handler.pending.get(timeout=1)
             except queue.Empty:
                 continue
 
             try:
-                if file_path in uploaded or not os.path.isfile(file_path):
+                if (file_path in uploaded or not os.path.isfile(file_path)
+                        or os.path.normcase(os.path.abspath(file_path)) in event_handler._session_offered):
                     continue
                 if not wait_until_finished(file_path):
                     logging.warning("Recording disappeared while waiting: %s", file_path)
                     continue
                 logging.info("Opening recording popup: %s", file_path)
-                show_title_popup(file_path, youtube, uploaded)
+                event_handler._session_offered.add(os.path.normcase(os.path.abspath(file_path)))
+                final_path = show_title_popup(file_path, youtube, uploaded)
+                if final_path:
+                    event_handler.remember_reviewed(file_path, final_path)
             except Exception as exc:
                 logging.exception("Could not process recording: %s", file_path)
                 show_error_dialog(
@@ -1948,9 +2192,14 @@ if __name__ == "__main__":
 
     ERROR_ALREADY_EXISTS = 183
 
-    if ctypes.windll.kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+    mutex_error = ctypes.windll.kernel32.GetLastError()
+    if mutex_error == ERROR_ALREADY_EXISTS:
+        ctypes.windll.kernel32.CloseHandle(mutex)
         print("YouTube Uploader is already running.")
         sys.exit(0)
+    if not mutex:
+        # Fail closed if Windows denied access to another instance's mutex.
+        raise ctypes.WinError(mutex_error)
 
     logging.basicConfig(
         filename=os.path.join(BASE_DIR, "uploader.log"),
